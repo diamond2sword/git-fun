@@ -14,6 +14,11 @@ Usage:
 EOF
 }
 
+on_sigint() {
+	printf '\nInterrupted.\n' >&2
+	exit 130
+}
+
 repo_root() {
 	local dir="${REPO_PATH:-$PWD}"
 	git -C "$dir" rev-parse --show-toplevel 2>/dev/null || {
@@ -54,6 +59,91 @@ EOF
 	printf 'Installed %s -> %s\n' "$cmd_name" "$target_path"
 }
 
+ensure_github_known_hosts() {
+	local known_hosts="${SSH_KNOWN_HOSTS:-$HOME/.ssh/known_hosts}"
+	local tmp_keys
+
+	mkdir -p -- "$(dirname -- "$known_hosts")"
+	chmod 700 -- "$(dirname -- "$known_hosts")"
+
+	if [[ -f "$known_hosts" ]]; then
+		ssh-keygen -f "$known_hosts" -R "github.com" >/dev/null 2>&1 || true
+	fi
+
+	tmp_keys="$(mktemp)"
+	if ! ssh-keyscan -t ed25519,rsa github.com >"$tmp_keys" 2>/dev/null || [[ ! -s "$tmp_keys" ]]; then
+		rm -f -- "$tmp_keys"
+		printf 'Error: failed to fetch github.com host keys via ssh-keyscan.\n' >&2
+		return 1
+	fi
+
+	cat -- "$tmp_keys" >>"$known_hosts"
+	rm -f -- "$tmp_keys"
+	chmod 600 -- "$known_hosts"
+}
+
+unlock_ssh_once() {
+	local key_path="${1:-$HOME/.ssh/id_ed25519}"
+	local sock_path="${SSH_AUTH_SOCK:-$HOME/.ssh/agent.sock}"
+	local passphrase=""
+	local fp=""
+	local rc=0
+
+	command -v expect >/dev/null 2>&1 || {
+		printf 'Error: expect is not installed.\n' >&2
+		return 1
+	}
+
+	mkdir -p -- "$(dirname -- "$sock_path")"
+	chmod 700 -- "$(dirname -- "$sock_path")"
+	export SSH_AUTH_SOCK="$sock_path"
+
+	if ! ssh-add -l >/dev/null 2>&1; then
+		rm -f -- "$sock_path"
+		eval "$(ssh-agent -a "$sock_path" -s)" >/dev/null
+	fi
+
+	fp="$(ssh-keygen -lf "$key_path" 2>/dev/null | awk '{print $2}' || true)"
+	if [[ -n "$fp" ]] && ssh-add -l 2>/dev/null | grep -qF "$fp"; then
+		return 0
+	fi
+
+	IFS= read -rs -p "Enter passphrase for $key_path: " passphrase
+	printf '\n'
+
+	if [[ -z "$passphrase" ]]; then
+		if ssh-add "$key_path" >/dev/null 2>&1; then
+			return 0
+		fi
+		printf 'Error: %s requires a non-empty passphrase.\n' "$key_path" >&2
+		return 1
+	fi
+
+	SSH_PASS="$passphrase" expect -c '
+		log_user 0
+		set timeout 30
+		set key [lindex $argv 0]
+		set pass $env(SSH_PASS)
+		spawn ssh-add $key
+		expect {
+			-re "Enter passphrase for .*: " {
+				send -- "$pass\r"
+				exp_continue
+			}
+			-re "Bad passphrase" {
+				exit 1
+			}
+			eof
+		}
+		catch wait result
+		exit [lindex $result 3]
+	' -- "$key_path"
+	rc=$?
+
+	unset passphrase
+	return "$rc"
+}
+
 ensure_gh_ssh_key() {
 	local target="$1"
 	local key_path="$HOME/.ssh/id_ed25519_${target}"
@@ -80,6 +170,17 @@ ensure_gh_ssh_key() {
 	return 1
 }
 
+prepare_ssh_auth() {
+	local root="$1"
+	local owner="${2:-$(origin_owner "$root" || true)}"
+	local key_path="$HOME/.ssh/id_ed25519"
+
+	[[ -n "$owner" ]] && key_path="$HOME/.ssh/id_ed25519_${owner}"
+	[[ -f "$key_path" ]] || key_path="$HOME/.ssh/id_ed25519"
+
+	ensure_github_known_hosts
+	unlock_ssh_once "$key_path"
+}
 
 sync_gh() {
 	local root="$1"
@@ -90,9 +191,13 @@ sync_gh() {
 	command -v gh >/dev/null 2>&1 || return 0
 	[[ -n "$target" ]] || return 0
 
+	trap 'on_sigint' INT
+	trap 'trap - INT' RETURN
+
 	while true; do
 		active="$(gh api user --jq .login 2>/dev/null || true)"
 		if [[ "$active" == "$target" ]]; then
+			ensure_gh_ssh_key "$target"
 			return 0
 		fi
 
@@ -107,15 +212,14 @@ sync_gh() {
 		gh auth login -p ssh -w -h github.com || true
 		sleep 1
 	done
-
-	ensure_gh_ssh_key "$target"
 }
-
 
 cmd_push() {
 	local root branch msg="${1:-update project}"
 	root="$(repo_root)"
 	branch="$(current_branch "$root")"
+
+	prepare_ssh_auth "$root"
 
 	git -C "$root" add -A
 	if git -C "$root" diff --cached --quiet; then
@@ -132,48 +236,63 @@ cmd_rebase() {
 	root="$(repo_root)"
 	branch="$(current_branch "$root")"
 
+	prepare_ssh_auth "$root"
+
 	git -C "$root" fetch origin "$branch"
 	git -C "$root" pull --rebase --autostash origin "$branch"
 }
 
 cmd_repos_push() {
-	local -a repos=()
-	local repo
+	local -a gitdirs=()
+	local gitdir repo
 
-	mapfile -d '' -t repos < <(find "$HOME" -maxdepth 3 -name .git -type d -print0 2>/dev/null)
-	for gitdir in "${repos[@]}"; do
+	mapfile -d '' -t gitdirs < <(find "$HOME" -maxdepth 3 -name .git -type d -print0 2>/dev/null)
+	for gitdir in "${gitdirs[@]}"; do
 		repo="$(dirname -- "$gitdir")"
 		printf '==> %s\n' "$repo"
+		REPO_PATH="$repo" sync_gh "$repo"
+		REPO_PATH="$repo" prepare_ssh_auth "$repo"
 		REPO_PATH="$repo" cmd_push "auto-sync" || true
 	done
 }
 
 main() {
 	local subcmd="${1:-}"
+	local root=""
 	shift || true
+
+	trap 'on_sigint' INT
 
 	case "$subcmd" in
 		install)
 			install_wrapper "${1:-}" "${2:-}"
 			;;
 		push)
-			sync_gh "$(repo_root)"
+			root="$(repo_root)"
+			sync_gh "$root"
 			cmd_push "${1:-update project}"
 			;;
 		rebase)
+			root="$(repo_root)"
 			cmd_rebase
 			;;
 		sync-gh)
-			sync_gh "$(repo_root)" "${1:-}"
+			root="$(repo_root)"
+			sync_gh "$root" "${1:-}"
 			;;
 		web)
-			gh repo view --web -R "$(repo_root)"
+			root="$(repo_root)"
+			(cd -- "$root" && gh repo view --web)
 			;;
 		repos-push)
 			cmd_repos_push
 			;;
 		git)
-			git -C "$(repo_root)" "$@"
+			root="$(repo_root)"
+			if [[ "${1:-}" =~ ^(push|pull|fetch|clone|ls-remote)$ ]]; then
+				prepare_ssh_auth "$root"
+			fi
+			git -C "$root" "$@"
 			;;
 		""|-h|--help)
 			usage
