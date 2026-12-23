@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+GIT_BASH_RAW_URL="${GIT_BASH_RAW_URL:-https://raw.githubusercontent.com/diamond2sword/git-fun/main/git.bash}"
+
 usage() {
 	cat <<'EOF'
 Usage:
   git-bash install [bin_dir] [cmd_name]
+  git-bash update
   git-bash push [commit_message]
   git-bash rebase
   git-bash sync-gh [owner]
@@ -17,6 +20,10 @@ EOF
 on_sigint() {
 	printf '\nInterrupted.\n' >&2
 	exit 130
+}
+
+script_self_path() {
+	cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && printf '%s/%s\n' "$PWD" "$(basename -- "${BASH_SOURCE[0]}")"
 }
 
 repo_root() {
@@ -40,23 +47,231 @@ origin_owner() {
 	[[ "$url" =~ ^git@github\.com:([^/]+)/ ]] && printf '%s\n' "${BASH_REMATCH[1]}" && return 0
 }
 
+resolve_repo_completion_path() {
+	local repo_dir="$1"
+	local p1="$repo_dir/functions/_git-bash"
+	local p2="$repo_dir/.zsh/completions/_git-bash"
+
+	if [[ -f "$p1" ]]; then
+		printf '%s\n' "$p1"
+		return 0
+	fi
+	if [[ -f "$p2" ]]; then
+		printf '%s\n' "$p2"
+		return 0
+	fi
+	return 1
+}
+
 install_wrapper() {
 	local bin_dir="${1:-${PREFIX:+$PREFIX/bin}}"
 	local cmd_name="${2:-git-bash}"
-	local script_path target_path
+	local src_path script_dir target_path comp_src comp_dst stale_git_comp
 
 	bin_dir="${bin_dir:-$HOME/.local/bin}"
-	script_path="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/$(basename -- "${BASH_SOURCE[0]}")"
+	src_path="$(script_self_path)"
+	script_dir="$(dirname -- "$src_path")"
 	target_path="$bin_dir/$cmd_name"
 
 	mkdir -p -- "$bin_dir"
 	cat >"$target_path" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-REPO_PATH="\$PWD" exec "$script_path" "\$@"
+REPO_PATH="\$PWD" exec "$src_path" "\$@"
 EOF
 	chmod 0755 "$target_path"
-	printf 'Installed %s -> %s\n' "$cmd_name" "$target_path"
+	printf 'Installed shim %s -> %s\n' "$target_path" "$src_path"
+
+	stale_git_comp="${PREFIX:-$HOME/.local}/share/zsh/site-functions/_git"
+	if [[ -f "$stale_git_comp" ]] && head -n 1 -- "$stale_git_comp" | grep -q '^#compdef git$'; then
+		rm -f -- "$stale_git_comp"
+		printf 'Removed shim %s (delegating to git plugin).\n' "$stale_git_comp"
+	fi
+
+	comp_src="$(resolve_repo_completion_path "$script_dir" || true)"
+	comp_dst="${PREFIX:-$HOME/.local}/share/zsh/site-functions/_git-bash"
+
+	if [[ -n "$comp_src" ]]; then
+		mkdir -p -- "$(dirname -- "$comp_dst")"
+		cp -f -- "$comp_src" "$comp_dst"
+		chmod 0644 "$comp_dst"
+		rm -f -- "${ZDOTDIR:-$HOME}/.zcompdump"* 2>/dev/null || true
+		printf 'Installed zsh completion -> %s\n' "$comp_dst"
+		printf 'Restart your Zsh session (e.g. exec zsh) to activate completion.\n'
+	else
+		printf 'Info: no completion file found (skipping).\n' >&2
+	fi
+}
+
+colorize_diff() {
+	if [[ -t 2 && "${TERM:-}" != "dumb" ]]; then
+		awk '
+			/^@@/           { printf "\033[36m%s\033[0m\n", $0; next }
+			/^\+[^+]/       { printf "\033[32m%s\033[0m\n", $0; next }
+			/^-[^-]/        { printf "\033[31m%s\033[0m\n", $0; next }
+			/^(---|\+\+\+)/ { printf "\033[1m%s\033[0m\n", $0; next }
+			{ print }
+		'
+	else
+		cat
+	fi
+}
+
+completion_raw_urls() {
+	local base_url
+
+	if [[ -n "${GIT_BASH_COMP_RAW_URL:-}" ]]; then
+		printf '%s\n' "$GIT_BASH_COMP_RAW_URL"
+		return 0
+	fi
+
+	if [[ "$GIT_BASH_RAW_URL" == */git.bash ]]; then
+		base_url="${GIT_BASH_RAW_URL%/git.bash}"
+	else
+		base_url="${GIT_BASH_RAW_URL%/*}"
+	fi
+
+	printf '%s/functions/_git-bash\n' "$base_url"
+	printf '%s/.zsh/completions/_git-bash\n' "$base_url"
+}
+
+fetch_completion_remote() {
+	local out_file="$1"
+	local url
+
+	while IFS= read -r url; do
+		[[ -n "$url" ]] || continue
+		if curl -fsSL --max-time 5 "$url" -o "$out_file" 2>/dev/null && [[ -s "$out_file" ]]; then
+			printf '%s\n' "$url"
+			return 0
+		fi
+		: >"$out_file"
+	done < <(completion_raw_urls)
+
+	return 1
+}
+
+sync_completion_from_remote() {
+	local force_prompt="${1:-0}"
+	local comp_url comp_dst repo_dir repo_comp diff_out answer updated=0
+	local tmp_comp=""
+
+	comp_dst="${PREFIX:-$HOME/.local}/share/zsh/site-functions/_git-bash"
+	tmp_comp="$(mktemp)"
+	trap 'rm -f -- "${tmp_comp:-}"' RETURN
+
+	if ! comp_url="$(fetch_completion_remote "$tmp_comp")"; then
+		[[ "$force_prompt" -eq 1 ]] && printf 'Info: could not fetch completion from functions/_git-bash or .zsh/completions/_git-bash\n' >&2
+		return 0
+	fi
+
+	if [[ -f "$comp_dst" ]] && cmp -s -- "$comp_dst" "$tmp_comp"; then
+		[[ "$force_prompt" -eq 1 ]] && printf 'zsh completion is already up to date.\n'
+		return 0
+	fi
+
+	printf '\033[33mCompletion update available (%s):\033[0m\n' "$comp_url" >&2
+	if [[ -f "$comp_dst" ]]; then
+		diff_out="$(diff -u --label "local: $comp_dst" --label "remote: $comp_url" "$comp_dst" "$tmp_comp" || true)"
+	else
+		diff_out="$(diff -u --label "local: (missing)" --label "remote: $comp_url" /dev/null "$tmp_comp" || true)"
+	fi
+
+	if [[ "$force_prompt" -eq 1 ]]; then
+		printf '%s\n' "$diff_out" | colorize_diff >&2
+	else
+		printf '%s\n' "$diff_out" | sed -n '1,60p' | colorize_diff >&2
+		printf 'Run "git-bash update" to apply.\n' >&2
+		return 0
+	fi
+
+	if [[ ! -t 0 || ! -t 2 ]]; then
+		return 0
+	fi
+
+	printf 'Apply zsh completion update via curl? [y/N] ' >&2
+	IFS= read -r answer </dev/tty || answer=""
+	case "${answer:-N}" in
+		y|Y|yes|YES)
+			mkdir -p -- "$(dirname -- "$comp_dst")"
+			cp -f -- "$tmp_comp" "$comp_dst"
+			chmod 0644 "$comp_dst"
+			printf 'Updated %s\n' "$comp_dst"
+			updated=1
+
+			repo_dir="$(dirname -- "$(script_self_path)")"
+			if repo_comp="$(resolve_repo_completion_path "$repo_dir")" && ! cmp -s -- "$repo_comp" "$tmp_comp"; then
+				cp -f -- "$tmp_comp" "$repo_comp"
+				chmod 0644 "$repo_comp"
+				printf 'Synced repo completion -> %s\n' "$repo_comp"
+			fi
+
+			rm -f -- "${ZDOTDIR:-$HOME}/.zcompdump"* 2>/dev/null || true
+			printf 'Restart your Zsh session (e.g. exec zsh) to reload completion.\n'
+			;;
+		*)
+			printf 'Skipped completion update.\n' >&2
+			;;
+	esac
+	return "$updated"
+}
+
+update_from_remote() {
+	local force_prompt="${1:-0}"
+	local self_path diff_out answer script_applied=0
+	local tmp_remote=""
+
+	command -v curl >/dev/null 2>&1 || {
+		[[ "$force_prompt" -eq 1 ]] && printf 'Error: curl not found.\n' >&2
+		return 0
+	}
+
+	self_path="$(script_self_path)"
+	tmp_remote="$(mktemp)"
+	trap 'rm -f -- "${tmp_remote:-}"' RETURN
+
+	if ! curl -fsSL --max-time 5 "$GIT_BASH_RAW_URL" -o "$tmp_remote" 2>/dev/null || [[ ! -s "$tmp_remote" ]]; then
+		[[ "$force_prompt" -eq 1 ]] && printf 'Info: could not fetch %s\n' "$GIT_BASH_RAW_URL" >&2
+		return 0
+	fi
+
+	if cmp -s -- "$self_path" "$tmp_remote"; then
+		[[ "$force_prompt" -eq 1 ]] && printf 'git-bash is already up to date.\n'
+	else
+		printf '\033[33mUpdate available for git-bash (%s):\033[0m\n' "$GIT_BASH_RAW_URL" >&2
+		diff_out="$(diff -u --label "local: $self_path" --label "remote: $GIT_BASH_RAW_URL" "$self_path" "$tmp_remote" || true)"
+
+		if [[ "$force_prompt" -eq 1 ]]; then
+			printf '%s\n' "$diff_out" | colorize_diff >&2
+		else
+			printf '%s\n' "$diff_out" | sed -n '1,60p' | colorize_diff >&2
+			printf 'Run "git-bash update" to apply.\n' >&2
+			sync_completion_from_remote 0 || true
+			return 0
+		fi
+
+		if [[ ! -t 0 || ! -t 2 ]]; then
+			return 0
+		fi
+
+		printf 'Apply update via curl? [y/N] ' >&2
+		IFS= read -r answer </dev/tty || answer=""
+		case "${answer:-N}" in
+			y|Y|yes|YES)
+				cp -f -- "$tmp_remote" "$self_path"
+				chmod 0755 "$self_path"
+				printf 'Updated %s\n' "$self_path"
+				script_applied=1
+				;;
+			*)
+				printf 'Skipped update.\n' >&2
+				;;
+		esac
+	fi
+
+	if [[ "$force_prompt" -eq 1 || "$script_applied" -eq 1 ]]; then
+		sync_completion_from_remote "$force_prompt" || true
+	fi
 }
 
 ensure_github_known_hosts() {
@@ -262,11 +477,28 @@ main() {
 	shift || true
 
 	trap 'on_sigint' INT
+	export REPO_PATH="${REPO_PATH:-$PWD}"
 
 	case "$subcmd" in
 		install)
 			install_wrapper "${1:-}" "${2:-}"
+			return 0
 			;;
+		update)
+			update_from_remote 1
+			return 0
+			;;
+		""|-h|--help)
+			usage
+			return 0
+			;;
+	esac
+
+	if [[ "${GIT_BASH_NO_UPDATE_CHECK:-0}" != "1" ]]; then
+		update_from_remote 0 || true
+	fi
+
+	case "$subcmd" in
 		push)
 			root="$(repo_root)"
 			sync_gh "$root"
@@ -293,9 +525,6 @@ main() {
 				prepare_ssh_auth "$root"
 			fi
 			git -C "$root" "$@"
-			;;
-		""|-h|--help)
-			usage
 			;;
 		*)
 			printf 'Unknown command: %s\n' "$subcmd" >&2
