@@ -40,20 +40,9 @@ ensure_ssh() {
 	mkdir -p -- "$(dirname -- "$SSH_AUTH_SOCK")" ~/.ssh && chmod 700 ~/.ssh
 	ssh-add -l >/dev/null 2>&1 || eval "$(ssh-agent -a "$SSH_AUTH_SOCK" -s)" >/dev/null
 	fp="$(ssh-keygen -lf "$key" 2>/dev/null | awk '{print $2}' || true)"
-	ssh-add -l 2>/dev/null | grep -qF "$fp" || {
-		if command -v expect >/dev/null 2>&1; then
-			local pass
-			IFS= read -rs -p "Passphrase for $key: " pass; printf '\n'
-			SSH_PASS="$pass" expect -c '
-				log_user 0; set timeout 30
-				spawn ssh-add [lindex $argv 0]
-				expect { "Enter passphrase*" { send -- "$env(SSH_PASS)\r"; exp_continue } eof }
-			' -- "$key"
-			unset pass
-		else
-			ssh-add "$key"
-		fi
-	}
+	if [[ -z "$fp" ]] || ! ssh-add -l 2>/dev/null | grep -qF "$fp"; then
+		ssh-add "$key"
+	fi
 	grep -q github.com ~/.ssh/known_hosts 2>/dev/null || ssh-keyscan -t ed25519 github.com >>~/.ssh/known_hosts 2>/dev/null
 }
 
