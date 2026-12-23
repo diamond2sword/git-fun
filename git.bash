@@ -1,22 +1,38 @@
 #!/bin/bash
 
-# shellcheck disable=SC2034,SC2317,SC2207,SC2046,SC2005,SC2002,SC2086,SC2115,SC2164 
+# shellcheck disable=SC2034,SC2317,SC2207,SC2046,SC2005,SC2002,SC2086,SC2115
 
 main () (
+	input_paraphrase
 	declare_strings "$@"
 	declare_ssh_auth_eval
 	add_ssh_key_to_ssh_agent
 	exec_git_command "$@"
 )
 
+input_paraphrase () {
+	pass_file="$HOME/ssh-key-passphrase.txt"
+
+	if [ -r "$pass_file" ] && [ -s "$pass_file" ]; then
+		SSH_KEY_PASSPHRASE="$(cat "$pass_file")"
+		echo "Loaded SSH passphrase from $pass_file."
+	else
+		read -rp "Enter SSH key passphrase: " SSH_KEY_PASSPHRASE
+		printf '\n'
+		printf '%s\n' "$SSH_KEY_PASSPHRASE" > "$pass_file"
+		chmod 600 "$pass_file"
+	fi
+
+}
+
 declare_strings () {
-	COMMAND_PATH="$(pwd)"
 	REPO_NAME="git-fun"
 	BRANCH_NAME="master"
 	GH_EMAIL="diamond2sword@gmail.com"
 	GH_NAME="diamond2sword"
 	DEFAULT_GIT_COMMAND_NAME="push"
 	THIS_FILE_NAME="git.bash"
+	PROJECT_NAME="project"
 	SSH_DIR_NAME=".ssh"
 	SSH_KEY_FILE_NAME="id_ed25519"
 	ROOT_PATH="$HOME"
@@ -24,16 +40,7 @@ declare_strings () {
 	SSH_TRUE_DIR="$ROOT_PATH/$SSH_DIR_NAME"
 	SSH_SYSTEM="ed25519"
 	COMMIT_NAME="update project"
-	SSH_KEY_PASSPHRASE_FILE="$HOME/.ssh-key-passphrase.txt"
-	{
-		file="$SSH_KEY_PASSPHRASE_FILE"
-		if ! [ -f "$file" ]; then
-			echo -en "No passphrase file found.\nCreate passphrase:"
-			read -r passphrase 
-			echo "$passphrase" > "$file"
-		fi
-	}
-	SSH_KEY_PASSPHRASE="$(cat "$file")"
+	SSH_KEY_PASSPHRASE="$(cat "$HOME/ssh-key-passphrase.txt")"
 	REPO_URL="https://github.com/$GH_NAME/$REPO_NAME"
 	SSH_REPO_URL="git@github.com:$GH_NAME/$REPO_NAME"
 }
@@ -42,6 +49,7 @@ exec_git_command () {
 	main () (
 		local git_command="$1"; shift
 		local args="$*"
+
 		declare_git_commands
 		reset_credentials
 		if [[ "$git_command" == "git" ]]; then
@@ -90,44 +98,6 @@ declare_git_commands () {
 			$cmd "$repo_name"
 		done
 	}
- 
-	update_git_bash () {
-		update_file=$THIS_FILE_NAME.new
-		goto "$REPO_PATH"
-		curl -LJ "https://raw.githubusercontent.com/$GH_NAME/$REPO_NAME/$BRANCH_NAME/$THIS_FILE_NAME" -o "$update_file"
-		mv -b "$THIS_FILE_NAME" "$THIS_FILE_NAME.bak"
-		mv "$update_file" "$THIS_FILE_NAME"
-		chmod +x "$THIS_FILE_NAME"
-	}
-
-	make_git_bash () {
-		if ping -c 1 google.com &> /dev/null; then
-			update_git_bash
-		fi
-		goto "$COMMAND_PATH"
-		repo_path="$(git rev-parse --show-toplevel)"
-		repo_name="$(basename $(git config remote.origin.url) | cut -d. -f1)"
-		goto "$repo_path"
-		branch_name="$(basename $(git symbolic-ref HEAD))"
-		gh_name="$(git config user.name)"
-		gh_email="$(git config user.email)"
-		update_file=$THIS_FILE_NAME.new
-		
-		cp "$REPO_PATH/$THIS_FILE_NAME" "$update_file"
-		sed -in "s/REPO_NAME=\".*\"/REPO_NAME=\"$repo_name\"/" "$update_file"
-		sed -in "s/BRANCH_NAME=\".*\"/BRANCH_NAME=\"$branch_name\"/" "$update_file"
-		sed -in "s/GH_NAME=\".*\"/GH_NAME=\"$gh_name\"/" "$update_file"
-		sed -in "s/GH_EMAIL=\".*\"/GH_EMAIL=\"$gh_email\"/" "$update_file"
-		[ -f "$THIS_FILE_NAME" ] && {
-	 		mv -b "$THIS_FILE_NAME" "$THIS_FILE_NAME.bak"
-		}
-		mv "$update_file" "$THIS_FILE_NAME"
-		chmod +x "$THIS_FILE_NAME"
-		
-		if ! cat ".gitignore" | grep -qF "$THIS_FILE_NAME*"; then
-			echo -e "$THIS_FILE_NAME*" >> ".gitignore"
-		fi
-	}
 
 	# install_git_bash_to_repo () {
 	# 	local repo_name="$1"
@@ -135,7 +105,7 @@ declare_git_commands () {
 	# 	goto "$repo_path"
 	# 	# get branch name
 	# 	local branch_name
-		# branch_name="$(git rev-parse --abbrev-ref HEAD)"
+	# 	branch_name="$(git rev-parse --abbrev-ref HEAD)"
 	# 	# copy files
 	# 	cp -rf "$REPO_PATH/git.bash" "$repo_path"
 	# 	rm -rf "$REPO_PATH/.ssh"
@@ -148,9 +118,11 @@ declare_git_commands () {
 		local system="$SSH_SYSTEM"
 		local ssh_key_title="termux"
 
-		gh auth logout
+		reset_credentials
 
-		gh auth login -p ssh --skip-ssh-key -w -s read:gpg_key,admin:public_key,admin:ssh_signing_key,delete_repo || exit 1
+		gh auth logout --hostname github.com --user $GH_NAME --no-revoke
+
+		gh auth login -p ssh --skip-ssh-key -w -s read:gpg_key,admin:public_key,admin:ssh_signing_key,delete_repo
 
 		rm -rf $HOME/.ssh
 
@@ -225,6 +197,7 @@ EOF
 	}
 
 	reset_credentials () {
+		goto "$REPO_PATH"
 		git config --global --unset credential.helper
 		git config --system --unset credential.helper
 		git config --global user.name "$GH_NAME"
@@ -233,11 +206,6 @@ EOF
 
 	push () {
 		[[ $1 ]] && COMMIT_NAME="$1"
-		repo_path="$(git rev-parse --show-toplevel 2>/dev/null || echo none)"
-		if ! $2 && [[ "$repo_path" != "none" ]]; then
-			bash "$repo_path/$THIS_FILE_NAME" push "$@" true
-			return
-		fi
 		goto "$REPO_PATH"
 		git add .
 		git commit -m "$COMMIT_NAME"
@@ -261,7 +229,8 @@ EOF
 }
 
 add_ssh_key_to_ssh_agent () {
-	chmod 600 "$SSH_TRUE_DIR/$SSH_KEY_FILE_NAME"
+	mkdir -p "$HOME/.ssh/agent" && chmod 700 "$HOME/.ssh/agent"
+	unset SSH_AUTH_SOCK SSH_AGENT_PID
 	eval "$(ssh-agent -s)"
 	ssh_auth_eval ssh-add "$SSH_TRUE_DIR/$SSH_KEY_FILE_NAME"
 }
