@@ -5,7 +5,7 @@ main () (
 	input_paraphrase
 	declare_strings "$@"
 	declare_git_commands
-	sync_gh_account || exit 1
+	sync_gh_account
 	declare_ssh_auth_eval
 	add_ssh_key_to_ssh_agent
 	exec_git_command "$@"
