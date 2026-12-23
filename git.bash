@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-GIT_BASH_RAW_URL="${GIT_BASH_RAW_URL:-https://raw.githubusercontent.com/diamond2sword/git-fun/main/git.bash}"
+GIT_BASH_RAW_URL="${GIT_BASH_RAW_URL:-}"
 
 usage() {
 	cat <<'EOF'
@@ -32,6 +32,50 @@ repo_root() {
 		printf 'Error: %s is not inside a git repository.\n' "$dir" >&2
 		return 1
 	}
+}
+
+repo_dir_for_script() {
+	local self_path dir
+	self_path="$(script_self_path)"
+	dir="$(dirname -- "$self_path")"
+	git -C "$dir" rev-parse --show-toplevel 2>/dev/null || true
+}
+
+resolve_git_bash_raw_url() {
+	if [[ -n "${GIT_BASH_RAW_URL:-}" ]]; then
+		printf '%s\n' "$GIT_BASH_RAW_URL"
+		return 0
+	fi
+
+	local root url owner repo branch self_path rel_path
+	root="$(repo_dir_for_script)"
+	[[ -n "$root" ]] || return 1
+
+	url="$(git -C "$root" remote get-url origin 2>/dev/null || true)"
+	[[ -n "$url" ]] || return 1
+
+	url="${url%.git}"
+	if [[ "$url" =~ ^https://github\.com/([^/]+)/([^/]+)$ ]]; then
+		owner="${BASH_REMATCH[1]}"
+		repo="${BASH_REMATCH[2]}"
+	elif [[ "$url" =~ ^git@github\.com:([^/]+)/([^/]+)$ ]]; then
+		owner="${BASH_REMATCH[1]}"
+		repo="${BASH_REMATCH[2]}"
+	else
+		return 1
+	fi
+
+	branch="$(git -C "$root" symbolic-ref --short HEAD 2>/dev/null || true)"
+	if [[ -z "$branch" ]]; then
+		branch="$(git -C "$root" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##' || true)"
+	fi
+	branch="${branch:-main}"
+
+	self_path="$(script_self_path)"
+	rel_path="${self_path#"$root"/}"
+	[[ "$rel_path" != "$self_path" && -n "$rel_path" ]] || rel_path="git.bash"
+
+	printf 'https://raw.githubusercontent.com/%s/%s/%s/%s\n' "$owner" "$repo" "$branch" "$rel_path"
 }
 
 current_branch() {
@@ -118,6 +162,7 @@ colorize_diff() {
 }
 
 completion_raw_urls() {
+	local raw_url="${1:-}"
 	local base_url
 
 	if [[ -n "${GIT_BASH_COMP_RAW_URL:-}" ]]; then
@@ -125,10 +170,12 @@ completion_raw_urls() {
 		return 0
 	fi
 
-	if [[ "$GIT_BASH_RAW_URL" == */git.bash ]]; then
-		base_url="${GIT_BASH_RAW_URL%/git.bash}"
+	[[ -n "$raw_url" ]] || return 1
+
+	if [[ "$raw_url" == */git.bash ]]; then
+		base_url="${raw_url%/git.bash}"
 	else
-		base_url="${GIT_BASH_RAW_URL%/*}"
+		base_url="${raw_url%/*}"
 	fi
 
 	printf '%s/functions/_git-bash\n' "$base_url"
@@ -136,7 +183,8 @@ completion_raw_urls() {
 }
 
 fetch_completion_remote() {
-	local out_file="$1"
+	local raw_url="$1"
+	local out_file="$2"
 	local url
 
 	while IFS= read -r url; do
@@ -146,13 +194,14 @@ fetch_completion_remote() {
 			return 0
 		fi
 		: >"$out_file"
-	done < <(completion_raw_urls)
+	done < <(completion_raw_urls "$raw_url" || true)
 
 	return 1
 }
 
 sync_completion_from_remote() {
 	local force_prompt="${1:-0}"
+	local raw_url="${2:-}"
 	local comp_url comp_dst repo_dir repo_comp diff_out answer updated=0
 	local tmp_comp=""
 
@@ -160,7 +209,7 @@ sync_completion_from_remote() {
 	tmp_comp="$(mktemp)"
 	trap 'rm -f -- "${tmp_comp:-}"' RETURN
 
-	if ! comp_url="$(fetch_completion_remote "$tmp_comp")"; then
+	if ! comp_url="$(fetch_completion_remote "$raw_url" "$tmp_comp")"; then
 		[[ "$force_prompt" -eq 1 ]] && printf 'Info: could not fetch completion from functions/_git-bash or .zsh/completions/_git-bash\n' >&2
 		return 0
 	fi
@@ -218,7 +267,7 @@ sync_completion_from_remote() {
 
 update_from_remote() {
 	local force_prompt="${1:-0}"
-	local self_path diff_out answer script_applied=0
+	local raw_url="" self_path diff_out answer script_applied=0
 	local tmp_remote=""
 
 	command -v curl >/dev/null 2>&1 || {
@@ -226,27 +275,33 @@ update_from_remote() {
 		return 0
 	}
 
+	raw_url="$(resolve_git_bash_raw_url || true)"
+	if [[ -z "$raw_url" ]]; then
+		[[ "$force_prompt" -eq 1 ]] && printf 'Info: cannot derive remote URL from git origin (set GIT_BASH_RAW_URL).\n' >&2
+		return 0
+	fi
+
 	self_path="$(script_self_path)"
 	tmp_remote="$(mktemp)"
 	trap 'rm -f -- "${tmp_remote:-}"' RETURN
 
-	if ! curl -fsSL --max-time 5 "$GIT_BASH_RAW_URL" -o "$tmp_remote" 2>/dev/null || [[ ! -s "$tmp_remote" ]]; then
-		[[ "$force_prompt" -eq 1 ]] && printf 'Info: could not fetch %s\n' "$GIT_BASH_RAW_URL" >&2
+	if ! curl -fsSL --max-time 5 "$raw_url" -o "$tmp_remote" 2>/dev/null || [[ ! -s "$tmp_remote" ]]; then
+		[[ "$force_prompt" -eq 1 ]] && printf 'Info: could not fetch %s\n' "$raw_url" >&2
 		return 0
 	fi
 
 	if cmp -s -- "$self_path" "$tmp_remote"; then
 		[[ "$force_prompt" -eq 1 ]] && printf 'git-bash is already up to date.\n'
 	else
-		printf '\033[33mUpdate available for git-bash (%s):\033[0m\n' "$GIT_BASH_RAW_URL" >&2
-		diff_out="$(diff -u --label "local: $self_path" --label "remote: $GIT_BASH_RAW_URL" "$self_path" "$tmp_remote" || true)"
+		printf '\033[33mUpdate available for git-bash (%s):\033[0m\n' "$raw_url" >&2
+		diff_out="$(diff -u --label "local: $self_path" --label "remote: $raw_url" "$self_path" "$tmp_remote" || true)"
 
 		if [[ "$force_prompt" -eq 1 ]]; then
 			printf '%s\n' "$diff_out" | colorize_diff >&2
 		else
 			printf '%s\n' "$diff_out" | sed -n '1,60p' | colorize_diff >&2
 			printf 'Run "git-bash update" to apply.\n' >&2
-			sync_completion_from_remote 0 || true
+			sync_completion_from_remote 0 "$raw_url" || true
 			return 0
 		fi
 
@@ -270,7 +325,7 @@ update_from_remote() {
 	fi
 
 	if [[ "$force_prompt" -eq 1 || "$script_applied" -eq 1 ]]; then
-		sync_completion_from_remote "$force_prompt" || true
+		sync_completion_from_remote "$force_prompt" "$raw_url" || true
 	fi
 }
 
