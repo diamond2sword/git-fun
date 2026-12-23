@@ -1,13 +1,53 @@
 #!/bin/bash
 
 main () (
+	bootstrap_bin "$@"
 	input_paraphrase
 	declare_strings "$@"
+	declare_git_commands
 	sync_gh_account || exit 1
 	declare_ssh_auth_eval
 	add_ssh_key_to_ssh_agent
 	exec_git_command "$@"
 )
+
+bootstrap_bin () {
+	local bin_dir="${INSTALL_BIN_DIR:-}"
+	local cmd_name="${INSTALL_CMD_NAME:-git-bash}"
+	local script_path
+	local target_path=""
+
+	script_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/${THIS_FILE_NAME:-git.bash}"
+
+	if [[ -z "$bin_dir" ]]; then
+		if [[ -n "${PREFIX:-}" && -d "$PREFIX/bin" ]]; then
+			bin_dir="$PREFIX/bin"
+		else
+			bin_dir="$HOME/.local/bin"
+		fi
+	fi
+
+	target_path="$bin_dir/$cmd_name"
+
+	if [[ "${1:-}" != "install" && -x "$target_path" ]]; then
+		return 0
+	fi
+
+	mkdir -p "$bin_dir"
+	cat > "$target_path" <<EOF
+#!/bin/bash
+REPO_PATH="\$PWD" exec "$script_path" "\$@"
+EOF
+	chmod +x "$target_path"
+
+	echo "Info: Installed '$cmd_name' at '$target_path' (targets \$PWD)."
+
+	if [[ "${1:-}" == "install" ]]; then
+		exit 0
+	fi
+}
+
+
 
 input_paraphrase () {
 	pass_file="$HOME/.ssh-key-passphrase.txt"
