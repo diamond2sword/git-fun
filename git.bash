@@ -3,6 +3,7 @@
 main () (
 	input_paraphrase
 	declare_strings "$@"
+	sync_gh_account || exit 1
 	declare_ssh_auth_eval
 	add_ssh_key_to_ssh_agent
 	exec_git_command "$@"
@@ -42,6 +43,34 @@ declare_strings () {
 	REPO_URL="https://github.com/$GH_NAME/$REPO_NAME"
 	SSH_REPO_URL="git@github.com:$GH_NAME/$REPO_NAME"
 }
+
+sync_gh_account () {
+	local repo_dir="${REPO_PATH:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+	local remote_url=""
+	local repo_owner=""
+	local active_user=""
+
+	if ! git -C "$repo_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+		echo "Error: '$repo_dir' (containing git.bash) is not a git repository." >&2
+		return 1
+	fi
+
+	remote_url="$(git -C "$repo_dir" remote get-url origin 2>/dev/null || true)"
+	repo_owner="$(printf '%s' "$remote_url" | sed -E 's#^(https://github\.com/|git@github\.com:)([^/]+)/.*#\2#')"
+	active_user="$(gh api user --jq .login 2>/dev/null || true)"
+
+	if [[ -n "$repo_owner" && "$active_user" != "$repo_owner" ]]; then
+		echo "Info: gh is '$active_user', repo needs '$repo_owner'. Switching..."
+		if ! gh auth switch --hostname github.com --user "$repo_owner" >/dev/null 2>&1; then
+			GH_NAME="$repo_owner"
+			login
+			active_user="$(gh api user --jq .login 2>/dev/null || printf '%s' "$repo_owner")"
+		fi
+	fi
+
+	[[ -n "$active_user" ]] && GH_NAME="$active_user"
+}
+
 
 exec_git_command () {
 	main () (
