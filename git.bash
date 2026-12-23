@@ -90,26 +90,27 @@ sync_gh_account () {
 	active_user="$(gh api user --jq .login 2>/dev/null || true)"
 	target_user="${REPO_OWNER:-$GH_NAME}"
 
-	if [[ -n "$target_user" && "$active_user" != "$target_user" ]]; then
-		if [[ -e "$REPO_PATH/$REPO_NAME" ]]; then
-			cfg_name="$(git -C "$REPO_PATH" config --get user.name 2>/dev/null || true)"
-			cfg_email="$(git -C "$REPO_PATH" config --get user.email 2>/dev/null || true)"
-			echo "Info: mismatch (gh='$active_user', expected='$target_user'); marker '$REPO_PATH/$REPO_NAME' exists (user.name='$cfg_name', user.email='$cfg_email')."
-			[[ -n "$cfg_name" ]] && GH_NAME="$cfg_name"
-			[[ -n "$cfg_email" ]] && GH_EMAIL="$cfg_email"
-		fi
-
-		echo "Info: switching gh from '$active_user' to '$target_user'..."
-		if ! gh auth switch --hostname github.com --user "$target_user" >/dev/null 2>&1; then
-			GH_NAME="$target_user"
-			login
-			active_user="$(gh api user --jq .login 2>/dev/null || printf '%s' "$target_user")"
-		fi
-
-		# Re-resolve identity after switching accounts
-		GH_NAME="${GH_USER:-$(git -C "$REPO_PATH" config --get user.name 2>/dev/null || printf '%s' "$active_user")}"
-		GH_EMAIL="${GH_EMAIL:-$(git -C "$REPO_PATH" config --get user.email 2>/dev/null || true)}"
+	# Specific account already logged in -> skip login
+	if [[ -n "$target_user" && "$active_user" == "$target_user" ]]; then
+		return 0
 	fi
+
+	# Otherwise (logged out or wrong account) -> login from scratch
+	if [[ -n "$REPO_PATH" && -n "$REPO_NAME" && -e "$REPO_PATH/$REPO_NAME" ]]; then
+		cfg_name="$(git -C "$REPO_PATH" config --get user.name 2>/dev/null || true)"
+		cfg_email="$(git -C "$REPO_PATH" config --get user.email 2>/dev/null || true)"
+		echo "Info: gh='${active_user:-none}', expected='$target_user'; marker '$REPO_PATH/$REPO_NAME' exists (user.name='$cfg_name', user.email='$cfg_email')."
+		[[ -n "$cfg_name" ]] && GH_NAME="$cfg_name"
+		[[ -n "$cfg_email" ]] && GH_EMAIL="$cfg_email"
+	fi
+
+	echo "Info: target gh account '$target_user' not active (current: '${active_user:-none}'). Logging in from scratch..."
+	[[ -n "$target_user" ]] && GH_NAME="$target_user"
+	login
+
+	active_user="$(gh api user --jq .login 2>/dev/null || printf '%s' "$target_user")"
+	GH_NAME="${GH_USER:-$(git -C "$REPO_PATH" config --get user.name 2>/dev/null || printf '%s' "$active_user")}"
+	GH_EMAIL="${GH_EMAIL:-$(git -C "$REPO_PATH" config --get user.email 2>/dev/null || true)}"
 }
 
 
