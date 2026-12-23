@@ -44,31 +44,72 @@ declare_strings () {
 	SSH_REPO_URL="git@github.com:$GH_NAME/$REPO_NAME"
 }
 
-sync_gh_account () {
+recover_git_context () {
 	local repo_dir="${REPO_PATH:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 	local remote_url=""
-	local repo_owner=""
-	local active_user=""
+	local gh_login=""
 
-	if ! git -C "$repo_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-		echo "Error: '$repo_dir' (containing git.bash) is not a git repository." >&2
+	if [[ ! -d "$repo_dir/.git" && ! -f "$repo_dir/.git" ]]; then
+		echo "Error: '$repo_dir' is not a git repository root (missing .git)." >&2
 		return 1
 	fi
 
-	remote_url="$(git -C "$repo_dir" remote get-url origin 2>/dev/null || true)"
-	repo_owner="$(printf '%s' "$remote_url" | sed -E 's#^(https://github\.com/|git@github\.com:)([^/]+)/.*#\2#')"
-	active_user="$(gh api user --jq .login 2>/dev/null || true)"
+	REPO_PATH="$repo_dir"
+	BRANCH_NAME="${GIT_BRANCH:-$(git -C "$repo_dir" symbolic-ref --short HEAD 2>/dev/null || git -C "$repo_dir" rev-parse --abbrev-ref HEAD 2>/dev/null)}"
 
-	if [[ -n "$repo_owner" && "$active_user" != "$repo_owner" ]]; then
-		echo "Info: gh is '$active_user', repo needs '$repo_owner'. Switching..."
-		if ! gh auth switch --hostname github.com --user "$repo_owner" >/dev/null 2>&1; then
-			GH_NAME="$repo_owner"
-			login
-			active_user="$(gh api user --jq .login 2>/dev/null || printf '%s' "$repo_owner")"
-		fi
+	remote_url="${GIT_REMOTE_URL:-$(git -C "$repo_dir" remote get-url origin 2>/dev/null || true)}"
+	if [[ -n "$remote_url" ]]; then
+		REPO_NAME="${GIT_REPO_NAME:-$(printf '%s' "$remote_url" | sed -E 's#\.git$##; s#.*/##')}"
+		REPO_OWNER="${GIT_REPO_OWNER:-$(printf '%s' "$remote_url" | sed -E 's#^(https://github\.com/|git@github\.com:)([^/]+)/.*#\2#')}"
+	else
+		REPO_NAME="${GIT_REPO_NAME:-$(basename "$repo_dir")}"
+		REPO_OWNER=""
 	fi
 
-	[[ -n "$active_user" ]] && GH_NAME="$active_user"
+	gh_login="$(gh api user --jq .login 2>/dev/null || true)"
+	GH_NAME="${GH_USER:-$(git -C "$repo_dir" config --get user.name 2>/dev/null || git config --global --get user.name 2>/dev/null || printf '%s' "$gh_login")}"
+	GH_EMAIL="${GH_EMAIL:-$(git -C "$repo_dir" config --get user.email 2>/dev/null || git config --global --get user.email 2>/dev/null || true)}"
+
+	if [[ -n "$REPO_OWNER" && -n "$REPO_NAME" ]]; then
+		REPO_URL="https://github.com/$REPO_OWNER/$REPO_NAME"
+		SSH_REPO_URL="git@github.com:$REPO_OWNER/$REPO_NAME"
+	elif [[ -n "$remote_url" ]]; then
+		REPO_URL="$remote_url"
+		SSH_REPO_URL="$remote_url"
+	fi
+}
+
+sync_gh_account () {
+	local active_user=""
+	local cfg_name=""
+	local cfg_email=""
+	local target_user=""
+
+	recover_git_context || return 1
+
+	active_user="$(gh api user --jq .login 2>/dev/null || true)"
+	target_user="${REPO_OWNER:-$GH_NAME}"
+
+	if [[ -n "$target_user" && "$active_user" != "$target_user" ]]; then
+		if [[ -e "$REPO_PATH/$REPO_NAME" ]]; then
+			cfg_name="$(git -C "$REPO_PATH" config --get user.name 2>/dev/null || true)"
+			cfg_email="$(git -C "$REPO_PATH" config --get user.email 2>/dev/null || true)"
+			echo "Info: mismatch (gh='$active_user', expected='$target_user'); marker '$REPO_PATH/$REPO_NAME' exists (user.name='$cfg_name', user.email='$cfg_email')."
+			[[ -n "$cfg_name" ]] && GH_NAME="$cfg_name"
+			[[ -n "$cfg_email" ]] && GH_EMAIL="$cfg_email"
+		fi
+
+		echo "Info: switching gh from '$active_user' to '$target_user'..."
+		if ! gh auth switch --hostname github.com --user "$target_user" >/dev/null 2>&1; then
+			GH_NAME="$target_user"
+			login
+			active_user="$(gh api user --jq .login 2>/dev/null || printf '%s' "$target_user")"
+		fi
+
+		# Re-resolve identity after switching accounts
+		GH_NAME="${GH_USER:-$(git -C "$REPO_PATH" config --get user.name 2>/dev/null || printf '%s' "$active_user")}"
+		GH_EMAIL="${GH_EMAIL:-$(git -C "$REPO_PATH" config --get user.email 2>/dev/null || true)}"
+	fi
 }
 
 
