@@ -1,7 +1,5 @@
 #!/bin/bash
 
-# shellcheck disable=SC2034,SC2317,SC2207,SC2046,SC2005,SC2002,SC2086,SC2115
-
 main () (
 	input_paraphrase
 	declare_strings "$@"
@@ -11,7 +9,7 @@ main () (
 )
 
 input_paraphrase () {
-	pass_file="$HOME/ssh-key-passphrase.txt"
+	pass_file="$HOME/.ssh-key-passphrase.txt"
 
 	if [ -r "$pass_file" ] && [ -s "$pass_file" ]; then
 		SSH_KEY_PASSPHRASE="$(cat "$pass_file")"
@@ -40,7 +38,7 @@ declare_strings () {
 	SSH_TRUE_DIR="$ROOT_PATH/$SSH_DIR_NAME"
 	SSH_SYSTEM="ed25519"
 	COMMIT_NAME="update project"
-	SSH_KEY_PASSPHRASE="$(cat "$HOME/ssh-key-passphrase.txt")"
+	SSH_KEY_PASSPHRASE="$(cat "$HOME/.ssh-key-passphrase.txt")"
 	REPO_URL="https://github.com/$GH_NAME/$REPO_NAME"
 	SSH_REPO_URL="git@github.com:$GH_NAME/$REPO_NAME"
 }
