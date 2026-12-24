@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+GIT_BASH_RAW_URL="${GIT_BASH_RAW_URL:-https://raw.githubusercontent.com/diamond2sword/git-fun/HEAD/git.bash}"
+
 usage() {
 	cat <<'EOF'
 Usage:
@@ -8,6 +10,7 @@ Usage:
   git-bash push [commit_message]
   git-bash web
   git-bash install [bin_dir] [cmd_name]
+  git-bash update
 EOF
 }
 
@@ -16,7 +19,11 @@ self_path() {
 }
 
 repo_root() {
-	git -C "${REPO_PATH:-$PWD}" rev-parse --show-toplevel
+	local dir="${REPO_PATH:-$PWD}"
+	if git -C "$dir" rev-parse --show-toplevel 2>/dev/null; then
+		return 0
+	fi
+	git -C "$(dirname -- "$(self_path)")" rev-parse --show-toplevel
 }
 
 origin_owner() {
@@ -33,17 +40,27 @@ ssh_key_for_owner() {
 }
 
 ensure_ssh() {
-	local root="$1" owner key fp
+	local root="$1" owner key fp sock
 	owner="${2:-$(origin_owner "$root" || true)}"
 	key="$(ssh_key_for_owner "$owner")"
-	export SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-$HOME/.ssh/agent.sock}"
-	mkdir -p -- "$(dirname -- "$SSH_AUTH_SOCK")" ~/.ssh && chmod 700 ~/.ssh
-	ssh-add -l >/dev/null 2>&1 || eval "$(ssh-agent -a "$SSH_AUTH_SOCK" -s)" >/dev/null
+	sock="${SSH_AUTH_SOCK:-$HOME/.ssh/agent.sock}"
+	export SSH_AUTH_SOCK="$sock"
+
+	mkdir -p -- "$(dirname -- "$sock")" "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+
+	if [[ -S "$sock" ]] && ! ssh-add -l >/dev/null 2>&1; then
+		rm -f -- "$sock"
+	fi
+	if ! ssh-add -l >/dev/null 2>&1; then
+		eval "$(ssh-agent -a "$sock" -s)" >/dev/null
+	fi
+
 	fp="$(ssh-keygen -lf "$key" 2>/dev/null | awk '{print $2}' || true)"
 	if [[ -z "$fp" ]] || ! ssh-add -l 2>/dev/null | grep -qF "$fp"; then
 		ssh-add "$key"
 	fi
-	grep -q github.com ~/.ssh/known_hosts 2>/dev/null || ssh-keyscan -t ed25519 github.com >>~/.ssh/known_hosts 2>/dev/null
+
+	grep -q github.com "$HOME/.ssh/known_hosts" 2>/dev/null || ssh-keyscan -t ed25519 github.com >>"$HOME/.ssh/known_hosts" 2>/dev/null
 }
 
 ensure_gh_key() {
@@ -59,13 +76,16 @@ ensure_gh_key() {
 	fi
 
 	out="$(gh ssh-key add "$pub" -t "termux-${owner}" 2>&1)" && return 0
-	[[ "$out" == *"key is already in use"* ]] && return 0
+	if [[ "$out" == *"key is already in use"* ]]; then
+		printf 'Warning: %s is already registered on another GitHub account.\n' "$pub" >&2
+		return 1
+	fi
 	printf '%s\n' "$out" >&2
 	return 1
 }
 
 sync_git_config() {
-	local root="$1" owner="${2:-}" key login name email
+	local root="$1" owner="${2:-}" key login name email uid
 	[[ -n "$owner" ]] || owner="$(origin_owner "$root" || true)"
 	key="$(ssh_key_for_owner "$owner")"
 
@@ -74,28 +94,47 @@ sync_git_config() {
 	email="$(gh api user/emails --jq '.[] | select(.primary == true) | .email' 2>/dev/null | head -n1 || true)"
 	[[ -n "$email" ]] || email="$(gh api user --jq .email 2>/dev/null || true)"
 	if [[ -z "$email" && -n "$login" ]]; then
-		local uid
 		uid="$(gh api user --jq .id 2>/dev/null || true)"
 		email="${uid:+${uid}+}${login}@users.noreply.github.com"
 	fi
 
 	[[ -n "${name:-$login}" ]] && git -C "$root" config user.name "${name:-$login}"
 	[[ -n "$email" ]] && git -C "$root" config user.email "$email"
-	if [[ -f "$key" ]]; then
-		git -C "$root" config core.sshCommand "ssh -i $key -o IdentitiesOnly=yes"
-	fi
+	[[ -f "$key" ]] && git -C "$root" config core.sshCommand "ssh -i $key -o IdentitiesOnly=yes"
 }
 
 sync_gh() {
-	local root="$1" target="${2:-$(origin_owner "$root" || true)}" active
+	local root="$1" target="${2:-$(origin_owner "$root" || true)}" active rc
 	command -v gh >/dev/null 2>&1 && [[ -n "$target" ]] || return 0
 	while true; do
 		active="$(gh api user --jq .login 2>/dev/null || true)"
-		[[ "$active" == "$target" ]] && { ensure_gh_key "$target"; return 0; }
+		if [[ "$active" == "$target" ]]; then
+			ensure_gh_key "$target"
+			return 0
+		fi
 		[[ -n "$active" ]] && gh auth logout --hostname github.com --user "$active" 2>/dev/null || true
-		gh auth login -p ssh -w -h github.com || true
+		set +e
+		gh auth login -p ssh -w -h github.com -s admin:public_key
+		rc=$?
+		set -e
+		if [[ "$rc" -eq 130 || "$rc" -eq 137 ]]; then
+			return "$rc"
+		fi
 		sleep 1
 	done
+}
+
+notify_update() {
+	command -v curl >/dev/null 2>&1 || return 0
+	local src tmp
+	src="$(self_path)"
+	tmp="$(mktemp)"
+	trap 'rm -f -- "${tmp:-}"' RETURN
+	if curl -fsSL --max-time 4 "$GIT_BASH_RAW_URL" -o "$tmp" 2>/dev/null && [[ -s "$tmp" ]]; then
+		if ! cmp -s -- "$src" "$tmp"; then
+			printf 'Update available from %s — run "git-bash update".\n' "$GIT_BASH_RAW_URL" >&2
+		fi
+	fi
 }
 
 do_login() {
@@ -107,7 +146,7 @@ do_login() {
 	if [[ -n "$target" ]]; then
 		sync_gh "${root:-$PWD}" "$target"
 	else
-		gh auth login -p ssh -w -h github.com
+		gh auth login -p ssh -w -h github.com -s admin:public_key
 		active="$(gh api user --jq .login 2>/dev/null || true)"
 		[[ -n "$active" ]] && ensure_gh_key "$active"
 	fi
@@ -128,6 +167,7 @@ do_push() {
 	git -C "$root" diff --cached --quiet && { echo "No changes."; return 0; }
 	git -C "$root" commit -m "${1:-update project}"
 	git -C "$root" push -u origin "$branch"
+	notify_update
 }
 
 do_web() {
@@ -162,6 +202,31 @@ EOF
 	printf 'Installed %s -> %s\n' "$dst" "$src"
 }
 
+do_update() {
+	local src tmp ans changes
+	src="$(self_path)"
+	tmp="$(mktemp)"
+	trap 'rm -f -- "${tmp:-}"' RETURN
+	curl -fsSL "$GIT_BASH_RAW_URL" -o "$tmp"
+	cmp -s -- "$src" "$tmp" && { echo "Already up to date."; return 0; }
+	changes="$(diff -u -- "$src" "$tmp" | grep -E '^[+-]' | grep -vE '^(\+\+\+|---)' || true)"
+	if [[ -t 2 && "${TERM:-}" != "dumb" ]]; then
+		printf '%s\n' "$changes" | awk '
+			/^\+/ { printf "\033[32m%s\033[0m\n", $0; next }
+			/^-/  { printf "\033[31m%s\033[0m\n", $0; next }
+		' >&2
+	else
+		printf '%s\n' "$changes" >&2
+	fi
+	printf 'Apply update from %s? [y/N] ' "$GIT_BASH_RAW_URL" >&2
+	IFS= read -r ans </dev/tty || ans=""
+	if [[ "$ans" =~ ^[yY](es)?$ ]]; then
+		cp -f -- "$tmp" "$src"
+		chmod 0755 "$src"
+		printf 'Updated %s\n' "$src"
+	fi
+}
+
 cmd="${1:-}"; shift || true
 case "$cmd" in
 	""|-h|--help) usage ;;
@@ -169,6 +234,7 @@ case "$cmd" in
 	push) do_push "${1:-update project}" ;;
 	web) do_web ;;
 	install) do_install "${1:-}" "${2:-}" ;;
+	update) do_update ;;
 	*) echo "Unknown: $cmd" >&2; usage >&2; exit 2 ;;
 esac
 
