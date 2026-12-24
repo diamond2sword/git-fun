@@ -7,7 +7,7 @@ usage() {
 	cat <<'EOF'
 Usage:
   git-bash login [owner]
-  git-bash push [commit_message]
+  git-bash push [-b|--branch <branch>] [-m|--message <msg>] [git push flags...]
   git-bash web
   git-bash install [bin_dir] [cmd_name]
   git-bash update
@@ -157,16 +157,69 @@ do_login() {
 }
 
 do_push() {
-	local root branch
+	local root branch target_branch="" msg="update project"
+	local -a git_push_args=()
 	root="$(repo_root)"
-	branch="$(git -C "$root" symbolic-ref --short HEAD)"
+
+	while (( $# > 0 )); do
+		case "$1" in
+			-b|--branch)
+				[[ $# -ge 2 ]] || { echo "Missing argument for $1" >&2; exit 2; }
+				target_branch="$2"
+				shift 2
+				;;
+			-b=*|--branch=*)
+				target_branch="${1#*=}"
+				shift
+				;;
+			-m|--message)
+				[[ $# -ge 2 ]] || { echo "Missing argument for $1" >&2; exit 2; }
+				msg="$2"
+				shift 2
+				;;
+			-m=*|--message=*)
+				msg="${1#*=}"
+				shift
+				;;
+			-h|--help)
+				usage
+				return 0
+				;;
+			--)
+				shift
+				git_push_args+=("$@")
+				break
+				;;
+			*)
+				git_push_args+=("$1")
+				shift
+				;;
+		esac
+	done
+
 	sync_gh "$root"
 	ensure_ssh "$root"
 	sync_git_config "$root"
+
+	if [[ -n "$target_branch" ]]; then
+		if git -C "$root" show-ref --verify --quiet "refs/heads/$target_branch"; then
+			git -C "$root" checkout "$target_branch"
+		else
+			git -C "$root" checkout -b "$target_branch" --track "origin/$target_branch" 2>/dev/null || \
+				git -C "$root" checkout -b "$target_branch"
+		fi
+	fi
+
+	branch="$(git -C "$root" symbolic-ref --short HEAD)"
 	git -C "$root" add -A
 	git -C "$root" diff --cached --quiet && { echo "No changes."; return 0; }
-	git -C "$root" commit -m "${1:-update project}"
-	git -C "$root" push -u origin "$branch"
+	git -C "$root" commit -m "$msg"
+
+	if (( ${#git_push_args[@]} > 0 )); then
+		git -C "$root" push "${git_push_args[@]}"
+	else
+		git -C "$root" push -u origin "$branch"
+	fi
 	notify_update
 }
 
@@ -179,9 +232,11 @@ do_web() {
 do_install() {
 	local bin="${1:-${PREFIX:+$PREFIX/bin}}"
 	local name="${2:-git-bash}"
-	local src dst comp_src comp_dst
+	local data_base src_dir src dst comp_src comp_dst plug_src plug_dst comp_installed=0
 	bin="${bin:-$HOME/.local/bin}"
+	data_base="${PREFIX:-$HOME/.local}"
 	src="$(self_path)"
+	src_dir="$(dirname -- "$src")"
 	dst="$bin/$name"
 
 	mkdir -p -- "$bin"
@@ -192,14 +247,26 @@ REPO_PATH="\$PWD" exec "$src" "\$@"
 EOF
 	chmod 0755 "$dst"
 
-	comp_src="$(dirname -- "$src")/functions/_git-bash"
-	comp_dst="${PREFIX:-$HOME/.local}/share/zsh/site-functions/_git-bash"
+	comp_src="$src_dir/functions/_git-bash"
+	comp_dst="$data_base/share/zsh/site-functions/_git-bash"
 	if [[ -f "$comp_src" ]]; then
 		mkdir -p -- "$(dirname -- "$comp_dst")"
 		cp -f -- "$comp_src" "$comp_dst"
 		rm -f -- "${ZDOTDIR:-$HOME}/.zcompdump"* 2>/dev/null || true
+		comp_installed=1
 	fi
+
+	plug_src="$src_dir/git-bash.plugin.zsh"
+	plug_dst="$data_base/share/zsh/plugins/git-bash/git-bash.plugin.zsh"
+	if [[ -f "$plug_src" ]]; then
+		mkdir -p -- "$(dirname -- "$plug_dst")"
+		cp -f -- "$plug_src" "$plug_dst"
+	fi
+
 	printf 'Installed %s -> %s\n' "$dst" "$src"
+	if (( comp_installed )); then
+		printf 'Restart zsh (run "exec zsh") to load zsh completion.\n'
+	fi
 }
 
 do_update() {
@@ -231,7 +298,7 @@ cmd="${1:-}"; shift || true
 case "$cmd" in
 	""|-h|--help) usage ;;
 	login) do_login "${1:-}" ;;
-	push) do_push "${1:-update project}" ;;
+	push) do_push "$@" ;;
 	web) do_web ;;
 	install) do_install "${1:-}" "${2:-}" ;;
 	update) do_update ;;
